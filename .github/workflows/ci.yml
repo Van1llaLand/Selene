@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [feat/selene]
+  push:
+    branches: [feat/selene]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      java: ${{ steps.paths.outputs.java }}
+      rust: ${{ steps.paths.outputs.rust }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select affected build jobs
+        id: paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          java=true
+          rust=true
+          changes="$RUNNER_TEMP/changed-paths"
+          if [[ -n "$BASE_SHA" && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]] &&
+             { git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"; } &&
+             git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$changes" &&
+             [[ -s "$changes" ]]; then
+            java=false
+            rust=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                README.md|docs/*.md|backend/README.md|core/README.md|observability/README.md|integrations/itemsadder/README.md) ;;
+                core/*|paper/*|velocity/*|gradle/*|build.gradle.kts|settings.gradle.kts|gradle.properties|gradlew|gradlew.bat) java=true ;;
+                backend/*|scripts/run-backend.sh) rust=true ;;
+                *) java=true; rust=true; break ;;
+              esac
+            done < "$changes"
+          fi
+          echo "java=$java" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
+  java:
+    name: Gradle build and tests
+    needs: changes
+    if: needs.changes.outputs.java == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+      - run: ./gradlew --no-daemon --build-cache build
+
+  rust:
+    name: Rust backend tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        with:
+          workspaces: backend
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - run: cargo +stable test --locked --manifest-path backend/Cargo.toml
+
+  gate:
+    name: CI gate
+    needs: [changes, java, rust]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check build results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          JAVA_REQUIRED: ${{ needs.changes.outputs.java }}
+          JAVA_RESULT: ${{ needs.java.result }}
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust }}
+          RUST_RESULT: ${{ needs.rust.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          for result in "$JAVA_REQUIRED:$JAVA_RESULT" "$RUST_REQUIRED:$RUST_RESULT"; do
+            case "$result" in
+              true:success|false:skipped) ;;
+              *) echo "::error::Unexpected build result: $result"; exit 1 ;;
+            esac
+          done
