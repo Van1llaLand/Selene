@@ -57,6 +57,7 @@
   "messages.blocked": "<yellow>Сначала завершите авторизацию.</yellow>",
   "messages.not-ready": "<yellow>Сейчас ожидается другое действие. Следуйте подсказке на экране.</yellow>",
   "messages.secure-command-only": "<red>Не вводите пароль в команде.</red> <gray>Используйте команду без аргументов — Selene откроет безопасный ввод.</gray>",
+  "messages.chat-input-unavailable": "<red>Защищённый ввод через чат сейчас недоступен. Попробуйте клиент с поддержкой диалогов.</red>",
   "messages.chat-login-prompt": "<gold>Введите пароль следующим сообщением в чат.</gold> <gray>Сообщение не будет опубликовано.</gray>",
   "messages.chat-register-prompt": "<gold>Придумайте пароль и отправьте его следующим сообщением в чат.</gold> <gray>Минимум 8 символов.</gray>",
   "messages.chat-confirm-prompt": "<gold>Повторите пароль ещё одним сообщением.</gold>",

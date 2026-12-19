@@ -4,6 +4,7 @@
   "messages.blocked": "<yellow>Please finish authentication first.</yellow>",
   "messages.not-ready": "<yellow>Follow the current prompt on your screen.</yellow>",
   "messages.secure-command-only": "<red>Do not include your password in a command.</red> <gray>Use /login or /register without arguments to open secure input.</gray>",
+  "messages.chat-input-unavailable": "<red>Secure chat input is currently unavailable. Try a client that supports dialogs.</red>",
   "messages.chat-login-prompt": "<gold>Type your password in your next chat message.</gold> <gray>It will not be published.</gray>",
   "messages.chat-register-prompt": "<gold>Choose a password and type it in chat.</gold> <gray>Use at least 8 characters.</gray>",
   "messages.chat-confirm-prompt": "<gold>Type your password again to confirm it.</gold>",
