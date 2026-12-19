@@ -15,7 +15,7 @@ Artifacts are `paper/build/libs/paper-0.1.0-dev.jar`, `velocity/build/libs/veloc
 
 ## Deployment layouts
 
-Standalone Paper connects directly to the Rust backend and uses PacketEvents when `packet-events-mode` resolves to `ENABLED`, so the real inventory never reaches an unauthenticated client. PacketEvents is optional on a dedicated `PROXY_AUTH` server and `AUTO` leaves it disabled there because that server has an isolated empty inventory. In a Velocity network, only Velocity connects to Rust; Paper talks only to Velocity through the Selene mTLS relay.
+Standalone Paper connects directly to the Rust backend and uses PacketEvents when `packet-events-mode` resolves to `ENABLED`, so the real inventory never reaches an unauthenticated client. On a dedicated `PROXY_AUTH` server, `AUTO` leaves the inventory firewall disabled because the inventory is isolated. The separate chat input listener uses PacketEvents when installed, regardless of inventory firewall mode. In a Velocity network, only Velocity connects to Rust; Paper talks only to Velocity through the Selene mTLS relay.
 
 Each process owns its private key. Copy only certificates or CA material required to establish trust; never copy a node's private key to another node. See [certificate setup](docs/certificates.md), [Paper adapter](docs/paper.md), [Velocity adapter](docs/velocity.md), [Java API](docs/api.md), and [backend](backend/README.md).
 
@@ -60,3 +60,17 @@ ip)` добавляет локальный признак подозритель
 сохранять содержимое пакетов. Для недоступного показателя возвращается `-1`; готовая
 константа — `ProtectionSignals.UNAVAILABLE`. Selene объединяет сигналы форка со
 своими подключениями, ошибками CAPTCHA/пароля и числом незавершённых сессий.
+
+### Authentication input without dialogs
+
+Paper uses native dialogs for clients on Minecraft 1.21.6 or newer. With
+`dialogs.fallback-to-chat: true`, older clients can send login passwords,
+registration confirmation and 2FA or recovery codes as ordinary chat messages
+after the corresponding Selene prompt. Map CAPTCHA also accepts its answer
+through this input path.
+
+PacketEvents cancels these incoming chat packets before Paper's chat handlers
+can inspect, broadcast, or log them. This path is available on dedicated
+`PROXY_AUTH` servers and offline-mode standalone servers with PacketEvents.
+Online standalone servers keep dialog input to preserve signed chat on the
+gameplay connection.
