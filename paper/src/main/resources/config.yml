@@ -303,3 +303,7 @@ messages:
   admin-status-invalid-request: '<red>Backend отклонил некорректный запрос.</red>'
   admin-status-busy: '<yellow>Backend занят. Повторите команду позже.</yellow>'
   admin-status-unavailable: '<red>Backend управления аккаунтами недоступен.</red>'
+
+console:
+  status: true
+  maintenance-status: true

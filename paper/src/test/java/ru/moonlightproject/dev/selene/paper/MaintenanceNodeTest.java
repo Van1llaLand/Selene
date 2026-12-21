@@ -15,6 +15,9 @@ class MaintenanceNodeTest{
   assertInstanceOf(MaintenanceMessage.Ack.class,MaintenanceCodec.decode(sent.get(1)));
   assertFalse(node.accept(new MaintenanceMessage.State(1,false,policy,"old","old")));
   assertTrue(node.debugLogging());assertFalse(logs.isEmpty());
+  assertFalse(node.accept(new MaintenanceMessage.State(2,true,policy,"test","retry")));
+  assertInstanceOf(MaintenanceMessage.Ack.class,MaintenanceCodec.decode(sent.get(2)));
+  assertTrue(node.publish(entries));
  }
  @Test void retriesSnapshotWhenNoPlayerCanCarryThePluginMessage(){
   var node=new MaintenanceNode("lobby",bytes->false,ignored->{});

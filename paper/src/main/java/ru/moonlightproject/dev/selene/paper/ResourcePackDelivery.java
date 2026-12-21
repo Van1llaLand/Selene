@@ -5,6 +5,14 @@ import java.util.HexFormat;
 import java.util.UUID;
 
 record ResourcePackDelivery(UUID id, String url, byte[] sha1, String prompt) {
+    boolean autoHash() {
+        return sha1 == null;
+    }
+
+    ResourcePackDelivery withHash(byte[] hash) {
+        return new ResourcePackDelivery(id, url, hash, prompt);
+    }
+
     static ResourcePackDelivery parse(String id, String url, String sha1, String prompt) {
         UUID parsedId;
         try {
@@ -21,13 +29,16 @@ record ResourcePackDelivery(UUID id, String url, byte[] sha1, String prompt) {
         if (!("http".equalsIgnoreCase(parsedUrl.getScheme()) || "https".equalsIgnoreCase(parsedUrl.getScheme())) || parsedUrl.getHost() == null) {
             throw new IllegalArgumentException("captcha.resource-pack.url must be a valid HTTP(S) URL");
         }
+        if ("auto".equalsIgnoreCase(sha1)) {
+            return new ResourcePackDelivery(parsedId, url, null, prompt == null ? "" : prompt);
+        }
         byte[] parsedHash;
         try {
             parsedHash = HexFormat.of().parseHex(sha1);
         } catch (IllegalArgumentException error) {
-            throw new IllegalArgumentException("captcha.resource-pack.sha1 must contain 40 hexadecimal characters", error);
+            throw new IllegalArgumentException("captcha.resource-pack.sha1 must be auto or contain 40 hexadecimal characters", error);
         }
-        if (parsedHash.length != 20) throw new IllegalArgumentException("captcha.resource-pack.sha1 must contain 40 hexadecimal characters");
+        if (parsedHash.length != 20) throw new IllegalArgumentException("captcha.resource-pack.sha1 must be auto or contain 40 hexadecimal characters");
         return new ResourcePackDelivery(parsedId, url, parsedHash, prompt == null ? "" : prompt);
     }
 }
