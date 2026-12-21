@@ -37,13 +37,16 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
  private final SecureChatInput secureInput=new SecureChatInput();
  private org.bukkit.configuration.file.YamlConfiguration settings;
  private PacketChatInput packetChatInput;
- private InventoryProtection inventoryProtection; private AuthGateway gateway; private AccountAdminGateway adminGateway; private AuthMessages messages; private LimboManager limbo; private PlayerPresentation presentation; private ResourcePackDelivery resourcePackDelivery; private InteractiveCaptchaManager interactiveCaptcha; private MaintenanceNode maintenanceNode; private int presentationTask=-1,maintenanceTask=-1; private boolean standalone,networkNode,captcha,dialogCapable,packetEventsEnabled;
+ private org.bukkit.scheduler.BukkitTask packHashTask;
+ private PackHashWatcher packHashWatcher;
+ private boolean statusLog;
+ private LimboHeuristics limboHeuristics; private InventoryProtection inventoryProtection; private AuthGateway gateway; private AccountAdminGateway adminGateway; private AuthMessages messages; private LimboManager limbo; private PlayerPresentation presentation; private ResourcePackDelivery resourcePackDelivery; private InteractiveCaptchaManager interactiveCaptcha; private MaintenanceNode maintenanceNode; private int presentationTask=-1,maintenanceTask=-1; private boolean standalone,networkNode,captcha,dialogCapable,packetEventsEnabled;
  private static final class Session {
   final Player player; final Object inventoryConnection; final AuthSession auth; final PresentationSnapshot snapshot;
   MapView map;
-  String captchaImage="",captchaGlyphs=""; Boolean packLoaded; int captchaDisplayGeneration;
+  String captchaImage="",captchaGlyphs=""; boolean packRequested; Boolean packLoaded; int captchaDisplayGeneration;
   String interactiveNonce="";
-  ManagementRequest management; boolean managementStarted;
+  ManagementRequest management; boolean managementStarted, parked;
   final AtomicBoolean chatQueued=new AtomicBoolean();
   volatile Object chatPrompt;
   Session(Player p,Object connection,AuthSession auth,PresentationSnapshot snapshot){player=p;inventoryConnection=connection;this.auth=auth;this.snapshot=snapshot;}
@@ -57,6 +60,8 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
    gateway=null;adminGateway=null;inventoryProtection=null;packetChatInput=null;resourcePackDelivery=null;interactiveCaptcha=null;
    presentationTask=-1;maintenanceTask=-1;standalone=false;networkNode=false;captcha=false;dialogCapable=false;packetEventsEnabled=false;
    settings=PaperConfiguration.load(getDataFolder().toPath(),this::getResource);
+   limboHeuristics=new LimboHeuristics(settings,getLogger(),()->packetEventsEnabled);
+   statusLog=settings.getBoolean("console.status",true);
    PaperConfigValidator.validate(settings.getValues(true));
    Map<String,String> builtIn;
    try(var reader=new java.io.InputStreamReader(Objects.requireNonNull(getResource("languages/en.json")),java.nio.charset.StandardCharsets.UTF_8)){
@@ -65,11 +70,12 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
    messages=new AuthMessages(LanguageCatalog.load(getDataFolder().toPath().resolve("languages"),settings.getString("language.default","en"),settings.getBoolean("language.auto-detect",true),builtIn));
    for(String key:List.of("unavailable","timeout","blocked","usage","CAPTCHA","CAPTCHA_INVALID","captcha-pack-fallback","captcha-pack-required","LOGIN","REGISTER","AUTHENTICATED","TOTP_REQUIRED","TOTP_INVALID","RECOVERY_INVALID","totp-format","INVALID_CREDENTIALS","ACCOUNT_EXISTS","RATE_LIMITED","BUSY","password-too-short","password-too-long","password-mismatch","captcha-format","INVALID_REQUEST","EXPIRED","UNAVAILABLE","not-ready","secure-command-only","chat-login-prompt","chat-register-prompt","chat-confirm-prompt","chat-totp-prompt","chat-input-unavailable","dialog-required","admin-console-only","admin-use-velocity","admin-help","admin-invalid-username","admin-list-header","admin-list-row","admin-list-more","admin-info","admin-status-ok","admin-status-not-found","admin-status-invalid-request","admin-status-busy","admin-status-unavailable"))messages.component("messages."+key);
    if(settings.getBoolean("console.banner",true))for(String line:StartupBanner.lines(getPluginMeta().getVersion(),"Paper"))getLogger().info(line);
-   getLogger().info(messages.plain("console.starting"));
+   status(messages.plain("console.starting"));
    String role=settings.getString("role","");if(!Set.of("STANDALONE","PROXY_AUTH","NETWORK_NODE").contains(role))throw new IllegalArgumentException("Invalid role");
    standalone=role.equals("STANDALONE");networkNode=role.equals("NETWORK_NODE");
    if(!standalone){
-    maintenanceNode=new MaintenanceNode(settings.getString("node-id",""),this::sendMaintenance,getLogger()::info);
+    boolean maintenanceLog=settings.getBoolean("console.maintenance-status",true);
+    maintenanceNode=new MaintenanceNode(settings.getString("node-id",""),this::sendMaintenance,line->{if(maintenanceLog)getLogger().info(line);});
     getServer().getMessenger().registerIncomingPluginChannel(this,MANAGEMENT_CHANNEL,this);
     getServer().getMessenger().registerOutgoingPluginChannel(this,MANAGEMENT_CHANNEL);
     getServer().getPluginManager().registerEvents(this,this);
@@ -81,7 +87,7 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
    String stage=settings.getString("stage","");if(!Set.of("AFTER_JOIN","BEFORE_JOIN").contains(stage))throw new IllegalArgumentException("stage must be AFTER_JOIN or BEFORE_JOIN");
    if(stage.equals("BEFORE_JOIN")&&standalone)throw new IllegalArgumentException("stage BEFORE_JOIN requires role PROXY_AUTH; standalone Paper has no separate gameplay backend");
    String captchaView=settings.getString("captcha-view","").toUpperCase(Locale.ROOT);if(!Set.of("MAP","DIALOG_FONT","INTERACTIVE").contains(captchaView))throw new IllegalArgumentException("captcha-view must be MAP, DIALOG_FONT or INTERACTIVE");
-   if(captchaView.equals("INTERACTIVE")){interactiveCaptcha=new InteractiveCaptchaManager(this,InteractiveCaptchaConfig.parse(settings.getConfigurationSection("interactive-captcha")),messages);interactiveCaptcha.load();}
+   if(captchaView.equals("INTERACTIVE")){interactiveCaptcha=new InteractiveCaptchaManager(this,InteractiveCaptchaConfig.parse(settings.getConfigurationSection("interactive-captcha")),messages);interactiveCaptcha.heuristics(limboHeuristics);interactiveCaptcha.load();}
    String packetMode=settings.getString("packet-events-mode","AUTO").toUpperCase(Locale.ROOT);
    if(!Set.of("AUTO","ENABLED","DISABLED").contains(packetMode))throw new IllegalArgumentException("packet-events-mode must be AUTO, ENABLED or DISABLED");
    packetEventsEnabled=packetMode.equals("ENABLED")||(packetMode.equals("AUTO")&&standalone);
@@ -94,9 +100,10 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
    if(captchaView.equals("DIALOG_FONT")&&pack.equals("NONE")&&!settings.getBoolean("captcha.resource-pack.enabled",false))throw new IllegalArgumentException("captcha-view DIALOG_FONT requires captcha.resource-pack.enabled or resource-pack-provider ItemsAdder/Oraxen");
    if(settings.getBoolean("captcha.resource-pack.enabled",false))resourcePackDelivery=ResourcePackDelivery.parse(
     settings.getString("captcha.resource-pack.id",""),settings.getString("captcha.resource-pack.url",""),settings.getString("captcha.resource-pack.sha1",""),settings.getString("captcha.resource-pack.prompt",""));
+   if(resourcePackDelivery!=null&&resourcePackDelivery.autoHash())startPackHashWatcher(resourcePackDelivery.url());
    if(exoProtection!=null){inventoryProtection=exoProtection;getServer().getPluginManager().registerEvents((org.bukkit.event.Listener)exoProtection,this);getLogger().info(ru.moonlightproject.dev.selene.core.ConsoleStyle.line("[+] shield   » inventory masked pre-auth • ExoLeaf core"));}
-   else if(packetEventsEnabled){inventoryProtection=new PacketEventsInventoryProtection();getLogger().info(messages.plain("console.packets-active",AuthMessages.literal("version",com.github.retrooper.packetevents.PacketEvents.getAPI().getVersion().toString())));}
-   else getLogger().info(messages.plain("console.packets-inactive",AuthMessages.literal("role",role),AuthMessages.literal("mode",packetMode)));
+   else if(packetEventsEnabled){inventoryProtection=new PacketEventsInventoryProtection(limboHeuristics);status(messages.plain("console.packets-active",AuthMessages.literal("version",com.github.retrooper.packetevents.PacketEvents.getAPI().getVersion().toString())));}
+   else status(messages.plain("console.packets-inactive",AuthMessages.literal("role",role),AuthMessages.literal("mode",packetMode)));
    // Dropping signed packets on an online standalone server would desynchronize the
    // player's chat signature chain when switching back to public chat.
    if((!standalone||!Bukkit.getOnlineMode())&&getServer().getPluginManager().isPluginEnabled("packetevents")){
@@ -109,8 +116,8 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
    Properties props=roleProperties(file,standalone);
    var tls=(!standalone || required(props,"endpoint").startsWith("tls:"))?tlsContext(file,props):null;
    if(standalone){BackendGateway backend=BackendGateway.connect(required(props,"endpoint"),tls,strictBoolean(props,"allow-loopback-plaintext"),Duration.ofSeconds(5));gateway=backend;adminGateway=backend;}else gateway=new RelayGateway(tls,required(props,"host"),positiveInt(props,"port"),Duration.ofSeconds(5),32);
-   if(standalone)getLogger().info(messages.plain("console.connection",AuthMessages.literal("target","Rust backend"),AuthMessages.literal("address",required(props,"endpoint"))));
-   else getLogger().info(messages.plain("console.connection",AuthMessages.literal("target","Velocity relay"),AuthMessages.literal("address",required(props,"host")+":"+positiveInt(props,"port"))));
+   if(standalone)status(messages.plain("console.connection",AuthMessages.literal("target","Rust backend"),AuthMessages.literal("address",required(props,"endpoint"))));
+   else status(messages.plain("console.connection",AuthMessages.literal("target","Velocity relay"),AuthMessages.literal("address",required(props,"host")+":"+positiveInt(props,"port"))));
    captcha=standalone&&strictBoolean(props,"captcha-required");
    try{Class.forName("io.papermc.paper.dialog.Dialog");dialogCapable=settings.getBoolean("dialogs.enabled",true);}catch(ClassNotFoundException ignored){}
    if(standalone)getServer().getPluginManager().registerEvents(this,this);
@@ -121,8 +128,8 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
    for(String command:List.of("login","register")){getCommand(command).setExecutor(this);getCommand(command).setTabCompleter((s,c,a,args)->List.of());}
    getCommand("selene").setExecutor(new AccountAdminCommand(this,standalone,adminGateway,messages,p->!locked(p),this::reload));
    getCommand("selene").setTabCompleter((s,c,a,args)->args.length==1?java.util.stream.Stream.of("reload","account").filter(x->x.startsWith(args[0].toLowerCase(Locale.ROOT))).toList():args.length==2&&args[0].equalsIgnoreCase("account")?java.util.stream.Stream.of("list","info","delete","reset-password","reset-totp").filter(x->x.startsWith(args[1].toLowerCase(Locale.ROOT))).toList():List.of());
-   presentationTask=Bukkit.getScheduler().scheduleSyncRepeatingTask(this,()->{long now=System.currentTimeMillis();for(Session session:sessions.values())if(current(session)&&session.auth.view().stage()!=AuthStage.AUTHENTICATED){presentation.render(session.player,session.snapshot,session.auth.view(),now);if(interactiveCaptcha!=null&&interactiveCaptcha.active(session.player))interactiveCaptcha.render(session.player,Countdown.secondsRemaining(now,session.auth.view().deadlineMillis()));}},20,20);
-   getLogger().info(messages.plain("console.ready",AuthMessages.literal("role",role),AuthMessages.literal("stage",stage),AuthMessages.literal("world",settings.getString("limbo.world")),AuthMessages.literal("dialogs",Boolean.toString(dialogCapable))));
+   presentationTask=Bukkit.getScheduler().scheduleSyncRepeatingTask(this,()->{long now=System.currentTimeMillis();for(Session session:sessions.values())if(current(session)&&!session.parked&&session.auth.view().stage()!=AuthStage.AUTHENTICATED){presentation.render(session.player,session.snapshot,session.auth.view(),now);if(interactiveCaptcha!=null&&interactiveCaptcha.active(session.player))interactiveCaptcha.render(session.player,Countdown.secondsRemaining(now,session.auth.view().deadlineMillis()));}},20,20);
+   status(messages.plain("console.ready",AuthMessages.literal("role",role),AuthMessages.literal("stage",stage),AuthMessages.literal("world",settings.getString("limbo.world")),AuthMessages.literal("dialogs",Boolean.toString(dialogCapable))));
    // Reload is unsupported: no existing connection may inherit authentication.
    for(Player p:Bukkit.getOnlinePlayers())p.kick(msg(p,"unavailable"));
   }catch(Exception | LinkageError e){String reason=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();getLogger().severe(ru.moonlightproject.dev.selene.core.ConsoleStyle.line("[x] init     » startup aborted: "+reason+"  server:shutdown"));getLogger().log(Level.FINE,"Selene startup failure details",e);Bukkit.shutdown();}
@@ -174,6 +181,8 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
  private static boolean strictBoolean(Properties props,String key){String value=required(props,key);if(!value.equalsIgnoreCase("true")&&!value.equalsIgnoreCase("false"))throw new IllegalArgumentException("Setting must be true or false: "+key);return Boolean.parseBoolean(value);}
  private static int positiveInt(Properties props,String key){int value=Integer.parseInt(required(props,key));if(value<1||value>65535)throw new IllegalArgumentException("Setting must be a valid port: "+key);return value;}
  @Override public void onDisable(){
+  if(packHashTask!=null)packHashTask.cancel();
+  packHashTask=null;packHashWatcher=null;
   for(Session s:sessions.values())s.player.kick(msg(s.player,"unavailable"));
   if(packetChatInput!=null)packetChatInput.close();
  if(interactiveCaptcha!=null)interactiveCaptcha.close();sessions.clear();resourcePackStatuses.clear();if(presentationTask!=-1)Bukkit.getScheduler().cancelTask(presentationTask);if(maintenanceTask!=-1)Bukkit.getScheduler().cancelTask(maintenanceTask);if(gateway!=null)gateway.close();if(inventoryProtection!=null)inventoryProtection.shutdown();
@@ -208,11 +217,36 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
   Bukkit.getScheduler().runTaskLater(this,()->{if(current(s)&&s.auth.view().stage()!=AuthStage.AUTHENTICATED)p.kick(msg(p,"timeout"));},timeoutMillis/50);
   if(standalone){flow.bindToken(s.auth,UUID.randomUUID().toString());request(s,"begin","","");}
  }
+ private void startPackHashWatcher(String url){
+  PackHashWatcher watcher=new PackHashWatcher(java.net.URI.create(url));
+  packHashWatcher=watcher;
+  long period=Math.max(30,settings.getInt("captcha.resource-pack.refresh-seconds",120))*20L;
+  packHashTask=Bukkit.getScheduler().runTaskTimerAsynchronously(this,()->{
+   try{
+    watcher.poll().ifPresent(hash->{
+     if(isEnabled())Bukkit.getScheduler().runTask(this,()->{
+      if(packHashWatcher!=watcher||resourcePackDelivery==null)return;
+      boolean first=resourcePackDelivery.autoHash();
+      resourcePackDelivery=resourcePackDelivery.withHash(hash);
+      status("[*] pack     » checksum updated");
+      if(first)for(Session session:sessions.values())if(session.packRequested)sendResourcePack(session);
+     });
+    });
+   }catch(IOException error){
+    if(isEnabled())getLogger().warning("[x] pack     » checksum refresh failed: "+error.getClass().getSimpleName());
+   }
+  },1L,period);
+ }
  private void sendResourcePack(Session s){
   if(!current(s)||resourcePackDelivery==null)return;
+  s.packRequested=true;
+  if(resourcePackDelivery.autoHash())return;
   var prompt=net.kyori.adventure.text.minimessage.MiniMessage.miniMessage().deserialize(resourcePackDelivery.prompt());
   s.player.setResourcePack(resourcePackDelivery.id(),resourcePackDelivery.url(),resourcePackDelivery.sha1(),prompt,true);
-  getLogger().info(ru.moonlightproject.dev.selene.core.ConsoleStyle.line("[*] pack     » resource pack sent to "+s.player.getName()));
+  status("[*] pack     » resource pack sent to "+s.player.getName());
+ }
+ private void status(String message){
+  if(statusLog)getLogger().info(ru.moonlightproject.dev.selene.core.ConsoleStyle.line(message));
  }
  private boolean sendMaintenance(byte[] message){
   Player carrier=getServer().getOnlinePlayers().stream().findFirst().orElse(null);if(carrier==null)return false;
@@ -230,6 +264,10 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
   if(standalone||networkNode)return;
   Session s=sessions.get(p.getUniqueId());if(s==null||s.player!=p)return;
   if(channel.equals(MANAGEMENT_CHANNEL)){
+   if(ParkRequest.matches(message)){
+    park(s);
+    return;
+   }
    ManagementRequest.decode(message,s.auth.view().sessionId()).ifPresent(request->{
     if(s.management==null){s.management=request;startManagement(s);}
    });
@@ -238,8 +276,20 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
   if(!channel.equals(SESSION_CHANNEL)||message.length!=16)return;
   var bytes=java.nio.ByteBuffer.wrap(message);String token=new UUID(bytes.getLong(),bytes.getLong()).toString();
   String existing=s.auth.view().sessionId();if(!existing.isEmpty()&&!existing.equals(token))return;
-  boolean first=existing.isEmpty();if(first&&!flow.bindToken(s.auth,token))return;p.sendPluginMessage(this,SESSION_CHANNEL,message);
+  boolean first=existing.isEmpty();
+  if(first&&!flow.bindToken(s.auth,token))return;
+  s.parked=false;
+  p.sendPluginMessage(this,SESSION_CHANNEL,message);
   if(first)Bukkit.getScheduler().runTask(this,()->{if(current(s)&&!s.managementStarted){if(s.management==null)request(s,"begin","","");else startManagement(s);}});
+ }
+ private void park(Session session){
+  if(!current(session)||session.parked||!session.auth.view().sessionId().isEmpty())return;
+  // The proxy holds the player here while the gameplay server is unavailable.
+  // Keep the normal auth deadline and restrictions while hiding the connecting UI.
+  session.parked=true;
+  session.player.clearTitle();
+  session.player.sendActionBar(net.kyori.adventure.text.Component.empty());
+  status("[*] park     » waiting for the gameplay server");
  }
  private boolean current(Session s){return sessions.get(s.player.getUniqueId())==s&&flow.isCurrent(s.auth)&&s.player.isOnline();}
  private AuthRequest dto(Session s,String op,String password,String answer){return dto(s,op,password,answer,"","");}
@@ -255,7 +305,7 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
     if(error!=null||reply==null){s.player.kick(msg(s.player,"unavailable"));return;}
     if(!flow.accept(s.auth,requestSession,reply,System.currentTimeMillis())){s.player.kick(msg(s.player,"unavailable"));return;}
     switch(reply.status()){
-     case "AUTHENTICATED" -> {s.chatPrompt=null;if(standalone&&packetChatInput!=null)packetChatInput.allowPublicChat(s.player);secureInput.clear(s.player.getUniqueId());if(interactiveCaptcha!=null)interactiveCaptcha.forget(s.player);if(packetEventsEnabled)inventoryProtection.authenticate(s.inventoryConnection);presentation.restore(s.player,s.snapshot);restoreVisibility(s);releaseMap(s);s.player.updateInventory();limbo.exit(s.player,s.snapshot);s.player.sendMessage(msg(s.player,"AUTHENTICATED"));}
+     case "AUTHENTICATED" -> {limboHeuristics.forget(s.player.getUniqueId());s.chatPrompt=null;if(standalone&&packetChatInput!=null)packetChatInput.allowPublicChat(s.player);secureInput.clear(s.player.getUniqueId());if(interactiveCaptcha!=null)interactiveCaptcha.forget(s.player);if(packetEventsEnabled)inventoryProtection.authenticate(s.inventoryConnection);presentation.restore(s.player,s.snapshot);restoreVisibility(s);releaseMap(s);s.player.updateInventory();limbo.exit(s.player,s.snapshot);s.player.sendMessage(msg(s.player,"AUTHENTICATED"));}
      case "CAPTCHA" -> {s.captchaImage=reply.image();s.captchaGlyphs=reply.captchaGlyphs();showCaptcha(s);}
      case "CAPTCHA_INTERACTIVE" -> {s.interactiveNonce=reply.challengeNonce();showInteractiveCaptcha(s);}
      case "LOGIN","REGISTER" -> openCredentialInput(s,reply.status());
@@ -418,9 +468,9 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
   if(!accepted){p.sendMessage(msg(p,"not-ready"));return true;}
   request(s,name,args[0],"");return true;
  }
- @EventHandler public void quit(PlayerQuitEvent e){if(!networkNode)e.quitMessage(null);secureInput.clear(e.getPlayer().getUniqueId());resourcePackStatuses.remove(e.getPlayer().getUniqueId());Session s=sessions.get(e.getPlayer().getUniqueId());if(s!=null&&s.player==e.getPlayer()&&sessions.remove(e.getPlayer().getUniqueId(),s)){if(interactiveCaptcha!=null)interactiveCaptcha.forget(s.player);if(packetEventsEnabled)inventoryProtection.close(s.inventoryConnection);presentation.restore(s.player,s.snapshot);restoreVisibility(s);releaseMap(s);gateway.call(dto(s,"close","",""));flow.close(s.auth);}}
- @EventHandler public void resourcePackStatus(PlayerResourcePackStatusEvent e){getLogger().info(ru.moonlightproject.dev.selene.core.ConsoleStyle.line("[*] pack     » player:"+e.getPlayer().getName()+"  status:"+e.getStatus()));Boolean loaded=switch(e.getStatus()){case SUCCESSFULLY_LOADED -> true;case DECLINED,FAILED_DOWNLOAD,INVALID_URL,FAILED_RELOAD,DISCARDED -> false;default -> null;};if(loaded==null)return;resourcePackStatuses.put(e.getPlayer().getUniqueId(),loaded);Session s=sessions.get(e.getPlayer().getUniqueId());if(s==null)return;s.packLoaded=loaded;if(loaded&&settings.getString("captcha.resource-pack-loading","MANUAL").equalsIgnoreCase("SERVER")&&s.auth.view().stage()==AuthStage.WAITING_FOR_CAPTCHA)showCaptcha(s);}
- @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void move(PlayerMoveEvent e){Location from=e.getFrom(),to=e.getTo();if(to!=null&&interactiveCaptcha!=null&&interactiveCaptcha.active(e.getPlayer())){interactiveCaptcha.move(e.getPlayer(),to);return;}if(locked(e.getPlayer())&&to!=null&&Countdown.movementChanged(from.getX(),from.getY(),from.getZ(),from.getYaw(),from.getPitch(),to.getX(),to.getY(),to.getZ(),to.getYaw(),to.getPitch()))e.setTo(from);}
+ @EventHandler public void quit(PlayerQuitEvent e){if(limboHeuristics!=null)limboHeuristics.forget(e.getPlayer().getUniqueId());if(!networkNode)e.quitMessage(null);secureInput.clear(e.getPlayer().getUniqueId());resourcePackStatuses.remove(e.getPlayer().getUniqueId());Session s=sessions.get(e.getPlayer().getUniqueId());if(s!=null&&s.player==e.getPlayer()&&sessions.remove(e.getPlayer().getUniqueId(),s)){if(interactiveCaptcha!=null)interactiveCaptcha.forget(s.player);if(packetEventsEnabled)inventoryProtection.close(s.inventoryConnection);presentation.restore(s.player,s.snapshot);restoreVisibility(s);releaseMap(s);gateway.call(dto(s,"close","",""));flow.close(s.auth);}}
+ @EventHandler public void resourcePackStatus(PlayerResourcePackStatusEvent e){status("[*] pack     » player:"+e.getPlayer().getName()+"  status:"+e.getStatus());Boolean loaded=switch(e.getStatus()){case SUCCESSFULLY_LOADED -> true;case DECLINED,FAILED_DOWNLOAD,INVALID_URL,FAILED_RELOAD,DISCARDED -> false;default -> null;};if(loaded==null)return;resourcePackStatuses.put(e.getPlayer().getUniqueId(),loaded);Session s=sessions.get(e.getPlayer().getUniqueId());if(s==null)return;s.packLoaded=loaded;if(loaded&&settings.getString("captcha.resource-pack-loading","MANUAL").equalsIgnoreCase("SERVER")&&s.auth.view().stage()==AuthStage.WAITING_FOR_CAPTCHA)showCaptcha(s);}
+ @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void move(PlayerMoveEvent e){Location from=e.getFrom(),to=e.getTo();if(to!=null&&interactiveCaptcha!=null&&interactiveCaptcha.active(e.getPlayer())){interactiveCaptcha.move(e.getPlayer(),to);return;}if(locked(e.getPlayer())&&to!=null&&Countdown.movementChanged(from.getX(),from.getY(),from.getZ(),from.getYaw(),from.getPitch(),to.getX(),to.getY(),to.getZ(),to.getYaw(),to.getPitch())){e.setTo(from);limboHeuristics.blockedMove(e.getPlayer());}}
  @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void teleport(PlayerTeleportEvent e){if(locked(e.getPlayer())&&e.getCause()!=PlayerTeleportEvent.TeleportCause.PLUGIN)e.setCancelled(true);}
  @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void command(PlayerCommandPreprocessEvent e){if(interactiveCaptcha!=null&&interactiveCaptcha.active(e.getPlayer())){e.setCancelled(true);e.getPlayer().sendMessage(msg(e.getPlayer(),"blocked"));return;}if(locked(e.getPlayer())){String c=e.getMessage().split(" ",2)[0].substring(1);if(!PacketPolicy.allowCommand(c)){e.setCancelled(true);e.getPlayer().sendMessage(msg(e.getPlayer(),"blocked"));}}}
  @EventHandler(priority=EventPriority.LOWEST,ignoreCancelled=false) public void chat(AsyncChatEvent event){

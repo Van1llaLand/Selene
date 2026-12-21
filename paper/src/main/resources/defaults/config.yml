@@ -25,5 +25,7 @@ language:
   auto-detect: true
 # Оформление консоли.
 console:
+  status: true
+  maintenance-status: true
   # Показывать компактный логотип и сведения о сборке при запуске.
   banner: true

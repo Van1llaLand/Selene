@@ -7,13 +7,15 @@ import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientCh
 /** Runs before a Bukkit player exists: unknown channels are always restricted. */
 final class InventoryFirewall extends PacketListenerAbstract {
  final ConnectionGate<User> gate=new ConnectionGate<>();
- InventoryFirewall(){super(PacketListenerPriority.HIGHEST);}
+ private final LimboHeuristics heuristics;
+ InventoryFirewall(LimboHeuristics heuristics){super(PacketListenerPriority.HIGHEST);this.heuristics=heuristics;}
  @Override public void onPacketSend(PacketSendEvent e){
   if(gate.authenticated(e.getUser()))return;
   if(e.getPacketType() instanceof PacketType.Play.Server t && PacketPolicy.sensitiveOutbound(t.name()))e.setCancelled(true);
  }
  @Override public void onPacketReceive(PacketReceiveEvent e){
   if(gate.authenticated(e.getUser()) || !(e.getPacketType() instanceof PacketType.Play.Client t))return;
+  if(t==PacketType.Play.Client.CLIENT_TICK_END&&e.getUser().getUUID()!=null)heuristics.tickEnd(e.getUser().getUUID());
   if(!PacketPolicy.allowInbound(t.name())){e.setCancelled(true);return;}
   if(t==PacketType.Play.Client.CHAT_COMMAND&&!PacketPolicy.allowCommand(new WrapperPlayClientChatCommand(e).getCommand()))e.setCancelled(true);
   if(t==PacketType.Play.Client.CHAT_COMMAND_UNSIGNED&&!PacketPolicy.allowCommand(new WrapperPlayClientChatCommandUnsigned(e).getCommand()))e.setCancelled(true);

@@ -8,10 +8,11 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
 final class PacketEventsInventoryProtection implements InventoryProtection {
-    private final InventoryFirewall firewall = new InventoryFirewall();
+    private final InventoryFirewall firewall;
     private final com.github.retrooper.packetevents.event.PacketListenerCommon registration;
 
-    PacketEventsInventoryProtection() {
+    PacketEventsInventoryProtection(LimboHeuristics heuristics) {
+        firewall = new InventoryFirewall(heuristics);
         var api = PacketEvents.getAPI();
         if (api == null || !api.isLoaded() || !api.isInitialized() || api.isTerminated()) {
             throw new IllegalStateException("PacketEvents API is present but not initialized; check plugin load order and PacketEvents startup logs");
