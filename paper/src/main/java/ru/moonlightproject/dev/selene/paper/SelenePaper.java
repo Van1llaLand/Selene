@@ -46,7 +46,7 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
   MapView map;
   String captchaImage="",captchaGlyphs=""; boolean packRequested; Boolean packLoaded; int captchaDisplayGeneration;
   String interactiveNonce="";
-  ManagementRequest management; boolean managementStarted;
+  ManagementRequest management; boolean managementStarted, parked;
   final AtomicBoolean chatQueued=new AtomicBoolean();
   volatile Object chatPrompt;
   Session(Player p,Object connection,AuthSession auth,PresentationSnapshot snapshot){player=p;inventoryConnection=connection;this.auth=auth;this.snapshot=snapshot;}
@@ -128,7 +128,7 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
    for(String command:List.of("login","register")){getCommand(command).setExecutor(this);getCommand(command).setTabCompleter((s,c,a,args)->List.of());}
    getCommand("selene").setExecutor(new AccountAdminCommand(this,standalone,adminGateway,messages,p->!locked(p),this::reload));
    getCommand("selene").setTabCompleter((s,c,a,args)->args.length==1?java.util.stream.Stream.of("reload","account").filter(x->x.startsWith(args[0].toLowerCase(Locale.ROOT))).toList():args.length==2&&args[0].equalsIgnoreCase("account")?java.util.stream.Stream.of("list","info","delete","reset-password","reset-totp").filter(x->x.startsWith(args[1].toLowerCase(Locale.ROOT))).toList():List.of());
-   presentationTask=Bukkit.getScheduler().scheduleSyncRepeatingTask(this,()->{long now=System.currentTimeMillis();for(Session session:sessions.values())if(current(session)&&session.auth.view().stage()!=AuthStage.AUTHENTICATED){presentation.render(session.player,session.snapshot,session.auth.view(),now);if(interactiveCaptcha!=null&&interactiveCaptcha.active(session.player))interactiveCaptcha.render(session.player,Countdown.secondsRemaining(now,session.auth.view().deadlineMillis()));}},20,20);
+   presentationTask=Bukkit.getScheduler().scheduleSyncRepeatingTask(this,()->{long now=System.currentTimeMillis();for(Session session:sessions.values())if(current(session)&&!session.parked&&session.auth.view().stage()!=AuthStage.AUTHENTICATED){presentation.render(session.player,session.snapshot,session.auth.view(),now);if(interactiveCaptcha!=null&&interactiveCaptcha.active(session.player))interactiveCaptcha.render(session.player,Countdown.secondsRemaining(now,session.auth.view().deadlineMillis()));}},20,20);
    status(messages.plain("console.ready",AuthMessages.literal("role",role),AuthMessages.literal("stage",stage),AuthMessages.literal("world",settings.getString("limbo.world")),AuthMessages.literal("dialogs",Boolean.toString(dialogCapable))));
    // Reload is unsupported: no existing connection may inherit authentication.
    for(Player p:Bukkit.getOnlinePlayers())p.kick(msg(p,"unavailable"));
@@ -264,6 +264,10 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
   if(standalone||networkNode)return;
   Session s=sessions.get(p.getUniqueId());if(s==null||s.player!=p)return;
   if(channel.equals(MANAGEMENT_CHANNEL)){
+   if(ParkRequest.matches(message)){
+    park(s);
+    return;
+   }
    ManagementRequest.decode(message,s.auth.view().sessionId()).ifPresent(request->{
     if(s.management==null){s.management=request;startManagement(s);}
    });
@@ -272,8 +276,20 @@ public final class SelenePaper extends JavaPlugin implements Listener, PluginMes
   if(!channel.equals(SESSION_CHANNEL)||message.length!=16)return;
   var bytes=java.nio.ByteBuffer.wrap(message);String token=new UUID(bytes.getLong(),bytes.getLong()).toString();
   String existing=s.auth.view().sessionId();if(!existing.isEmpty()&&!existing.equals(token))return;
-  boolean first=existing.isEmpty();if(first&&!flow.bindToken(s.auth,token))return;p.sendPluginMessage(this,SESSION_CHANNEL,message);
+  boolean first=existing.isEmpty();
+  if(first&&!flow.bindToken(s.auth,token))return;
+  s.parked=false;
+  p.sendPluginMessage(this,SESSION_CHANNEL,message);
   if(first)Bukkit.getScheduler().runTask(this,()->{if(current(s)&&!s.managementStarted){if(s.management==null)request(s,"begin","","");else startManagement(s);}});
+ }
+ private void park(Session session){
+  if(!current(session)||session.parked||!session.auth.view().sessionId().isEmpty())return;
+  // The proxy holds the player here while the gameplay server is unavailable.
+  // Keep the normal auth deadline and restrictions while hiding the connecting UI.
+  session.parked=true;
+  session.player.clearTitle();
+  session.player.sendActionBar(net.kyori.adventure.text.Component.empty());
+  status("[*] park     » waiting for the gameplay server");
  }
  private boolean current(Session s){return sessions.get(s.player.getUniqueId())==s&&flow.isCurrent(s.auth)&&s.player.isOnline();}
  private AuthRequest dto(Session s,String op,String password,String answer){return dto(s,op,password,answer,"","");}
